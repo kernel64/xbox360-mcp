@@ -126,7 +126,7 @@ def test_server_pad_tools(server, fake):
     threading.Timer(0.05, fp.rumble_from_console, (180, 60)).start()
     r = server.xbox_pad("press", buttons="a", ms=200)
     assert r["done"] == "press" and fp.history[-3:][0].startswith("press a 200")
-    assert r["rumble"]["events"][0]["left"] == 180  # vibration caused by the press is reported
+    assert r["rumble"]["events"][0].endswith(" 180,60")  # vibration caused by the press is reported
 
     server.xbox_pad("move", left_stick=[0, 1], rt=0.5)
     assert "stick l 0 32767" in fp.history and "trigger r 128" in fp.history
@@ -138,7 +138,7 @@ def test_server_pad_tools(server, fake):
     rid = server.xbox_pad_state()["rumble_last_id"]
     threading.Timer(0.2, fp.rumble_from_console, (0, 0)).start()
     r = server.xbox_pad_rumble(since_id=rid, wait_seconds=3)
-    assert r["events"][0]["left"] == 0 and r["next_since_id"] == rid + 1
+    assert r["events"][0].endswith(" 0,0") and r["next_since_id"] == rid + 1
     assert server.xbox_pad_rumble(since_id=rid + 1, wait_seconds=0.2)["timed_out"]
 
     assert server.xbox_power("off", timeout_seconds=10)["result"] == "console off"

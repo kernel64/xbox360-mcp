@@ -928,14 +928,20 @@ def xbox_lock_status() -> dict | str:
 MAX_WAIT = 100.0  # stay under Claude Code's ~120 s before a call goes to the background
 
 
-def _rumble_view(r: dict) -> dict:
-    now = r["now_ms"]
-    return {
-        "current": r["current"],
-        "events": [e.to_dict(now) for e in r["events"]],
-        "next_since_id": r["last_id"],
-        **({"lost": "older events were overwritten (64 kept): poll more often"} if r["lost"] else {}),
-    }
+RUMBLE_SHOWN = 30
+
+
+def _rumble_view(r: dict, limit: int = RUMBLE_SHOWN) -> dict:
+    """Compact: one "#id -ago_s left,right" string per event (Claude re-reads every result)."""
+    now, events = r["now_ms"], r["events"]
+    out: dict = {"current": r["current"], "next_since_id": r["last_id"], "count": len(events)}
+    shown = events[-limit:] if limit else events
+    if len(shown) < len(events):
+        out["cut"] = f"{len(events) - len(shown)} older events not shown (pass since_id)"
+    out["events"] = [f"#{e.id} -{(now - e.t_ms) / 1000:.2f}s {e.left},{e.right}" for e in shown]
+    if r["lost"]:
+        out["lost"] = "events after since_id were overwritten (64 kept): poll more often"
+    return out
 
 
 @tool(RO)
@@ -1032,8 +1038,8 @@ def xbox_pad(
 @tool(RO)
 def xbox_pad_rumble(since_id: int | None = None, wait_seconds: float = 0) -> dict:
     """Vibration the console sent to the controller: one event per change of the motor levels
-    (left = large / low-frequency motor, right = small one, 0-255; 0,0 = stopped), with how long
-    ago it happened. since_id=None returns the recent history (64 kept); pass next_since_id from
+    (left = large / low-frequency motor, right = small one, 0-255; 0,0 = stopped), as
+    "#id -seconds_ago left,right". since_id=None returns the 30 most recent; pass next_since_id from
     the previous call to get only new events. wait_seconds > 0 blocks until a new event arrives
     (max 100 s): start it, then act, e.g. "did taking damage make the pad shake?"."""
     st = pad.state() if since_id is None and wait_seconds else None
