@@ -365,7 +365,19 @@ class XboxConsole:
 
         def go(c: XbdmConnection) -> bytes:
             (length,) = struct.unpack("<I", self._getfile_start(c, command))
-            return c.read_exact(length)
+            if size is None or length <= size:
+                return c.read_exact(length)
+            # Retail-style xbdm (checked on a Slim, 2026-12-09) ignores offset/size and sends the
+            # whole file: stream it and keep only the window asked for (constant memory).
+            start, end = offset or 0, (offset or 0) + size
+            keep, pos = bytearray(), 0
+            while pos < length:
+                chunk = c.read_exact(min(1 << 20, length - pos))
+                lo, hi = max(start - pos, 0), min(end - pos, len(chunk))
+                if lo < hi:
+                    keep += chunk[lo:hi]
+                pos += len(chunk)
+            return bytes(keep)
 
         return self._run(go)
 

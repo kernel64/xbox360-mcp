@@ -167,9 +167,8 @@ class Handler(socketserver.BaseRequestHandler):
                     self.send("414- access denied")
                     continue
                 data = c.files[key]
-                off = kv.get("offset", 0)
-                size = kv.get("size", len(data) - off)
-                data = data[off : off + size]
+                # Like the real console's xbdm (checked 2026-12-09): offset= / size= are ignored,
+                # the whole file comes back.
                 self.send("203- binary response follows")
                 self.request.sendall(struct.pack("<I", len(data)) + data)
             elif verb == "sendfile":

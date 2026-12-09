@@ -128,8 +128,9 @@ Claude can either wait in line (`xbox_lock(wait_seconds=...)`) or go do somethin
 
 The reservation lives in a small file under `~/.xbox360-mcp/locks/`, so it works across every session
 and the CLI on the same PC. Every `xbox_*` call from the holder renews it, and it goes away on its own
-after `XBOX360_LOCK_LEASE` seconds of inactivity, or as soon as the holder's process is gone (when
-you close that Claude Code window, for instance). If one ever gets stuck anyway,
+after `XBOX360_LOCK_LEASE` seconds of inactivity, or as soon as the holder's Claude Code session is
+gone (when you close that window, for instance). Restarting only the session's MCP server (`/mcp`
+reconnect) keeps it: the new server takes it back and tells the agent. If one ever gets stuck anyway,
 `xbox360 unlock --force` clears it.
 
 A few things I learned the hard way with several agents sharing one console:
@@ -138,7 +139,8 @@ A few things I learned the hard way with several agents sharing one console:
   then started their scripts before they actually had the console. Past that it fails with who holds
   it; calling it again keeps waiting.
 - FTP uploads, `xbreboot` and other scripts don't renew the reservation. For a long scripted run, take
-  it with `xbox_lock(reason=..., lease_seconds=1800)`.
+  it with `xbox_lock(reason=..., lease_seconds=1800)`. `xbox_lock_status` warns when the lease had
+  less than 2 minutes left.
 - Scripts can check they really have the console before doing anything:
   `xbox360 lock-status --expect Harissa64 || exit 1`.
 - A session and its subagents share the same server, so they share one reservation.

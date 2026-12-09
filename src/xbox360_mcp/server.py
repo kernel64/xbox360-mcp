@@ -73,6 +73,11 @@ cfg = Config.from_env()
 xbox = XboxConsole(cfg.host, cfg.port, cfg.timeout)
 notifier = NotificationListener(cfg.host, cfg.port, attach_debugger=cfg.attach_debugger, log_file=cfg.log_file)
 console_lock = ConsoleLock(cfg.host, lease_seconds=cfg.lock_lease)
+try:
+    # Restarted by /mcp reconnect while this session held the console: take the reservation back.
+    _lock_note = console_lock.adopt()
+except Exception as _e:  # never block the server start on the lock file
+    _lock_note = f"could not check for a reservation from before the restart: {_e}"
 atexit.register(lambda: console_lock.release())
 card = capture_mod.CaptureCard.from_env()
 pad = pad_mod.Pad()  # host from XBOX360_PAD_HOST, else LAN discovery on first use
@@ -118,9 +123,32 @@ def _guard_write() -> None:
         raise ConsoleBusy(e.info, LOCK_HINT) from None
 
 
+LEASE_WARNING_S = 120
+
+
+def _take_lock_note() -> dict:
+    """The adopt() note, shown once."""
+    global _lock_note
+    note, _lock_note = _lock_note, None
+    return {"note": note} if note else {}
+
+
+def _lease_warning(info: dict) -> dict:
+    """This call renewed the lease (friendly): warn if it was about to run out before."""
+    left = console_lock.last_lease_left
+    if info.get("held_by_me") and left is not None and left < LEASE_WARNING_S:
+        return {"warning": f"your lease had only {max(0, int(left))} s left before this call renewed it: during "
+                           "out-of-band work (FTP, scripts), call xbox_lock_status more often or take the lock "
+                           "with a longer lease_seconds"}
+    return {}
+
+
 def _lock_info() -> dict | str:
     st = console_lock.status()
-    return st if st else "free"
+    note = _take_lock_note()
+    if not st:
+        return {"lock": "free", **note} if note else "free"
+    return {**st, **_lease_warning(st), **note}
 
 
 MAX_TEXT = 30_000  # characters; Claude Code rejects tool results much past ~80k
@@ -870,8 +898,14 @@ def xbox_lock(reason: str, wait_seconds: float = 0, owner: str | None = None, le
       runs, or call xbox_lock_status every few minutes. Calling xbox_lock again also renews it.
     - It ends when this session's MCP server stops, and it is shared by this session and its
       subagents (same server): they can't use it to coordinate with each other.
-    owner = name shown to the others (e.g. your project name). Also opens the debug-log channel
-    (without attaching the debugger, and detaching one left by another program: see xbox_debugger).
+    - A restart of this session's MCP server (/mcp reconnect) keeps the reservation: the new server
+      takes it back (a "note" says so, or says it was lost if the lease ran out meanwhile).
+    owner = name shown to the others (e.g. your project name). Also opens the debug-log channel.
+    Debugger: taking the console detaches any debugger left attached (by an XDK tool, another
+    program or session); "debugger": "detached" confirms it, so no need to send `debugger
+    disconnect` yourself. It then stays detached unless you call xbox_debugger(attach), and
+    xbox_unlock detaches it again. If the console does not answer, "console_reachable": false and a
+    warning say so: the reservation is held, but nothing can run until the console is back.
     Release it with xbox_unlock right after the test."""
     if owner:
         console_lock.owner = owner
@@ -884,9 +918,31 @@ def xbox_lock(reason: str, wait_seconds: float = 0, owner: str | None = None, le
         hint = f"Still busy after waiting {min(wait_seconds, MAX_LOCK_WAIT):.0f} s. " if wait_seconds > 0 else ""
         raise ConsoleBusy(e.info, hint + LOCK_HINT) from None
     if not was_mine and not notifier.attach_debugger:
-        info["debugger"] = _detach_quietly()
-    _ensure_notifier()
-    return info
+        detach = _detach_quietly()
+        reachable = not detach.startswith(UNREACHABLE_DETACH)
+        if reachable:
+            info["debugger"] = detach
+    else:
+        reachable = _reachable()
+    if not reachable:
+        info["console_reachable"] = False
+        info["warning"] = (f"Console unreachable at {cfg.host}: the reservation is held, but nothing can run on "
+                           "the console until it answers (powered off, booting, or xbdm not loaded).")
+    _ensure_notifier()  # it reconnects by itself once the console answers
+    return {**info, **_take_lock_note()}
+
+
+UNREACHABLE_DETACH = "could not detach: Console unreachable"
+
+
+def _reachable() -> bool:
+    try:
+        xbox.raw("dbgname")
+        return True
+    except XbdmConnectionError:
+        return False
+    except Exception:
+        return True  # it answered something
 
 
 def _detach_quietly() -> str:

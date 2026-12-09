@@ -92,6 +92,68 @@ def pid_alive(pid: int) -> bool:
     return True
 
 
+def _parent_map() -> dict[int, tuple[int, str]]:
+    """pid -> (parent pid, executable name) for every process."""
+    out: dict[int, tuple[int, str]] = {}
+    if os.name == "nt":
+        import ctypes
+        from ctypes import wintypes
+
+        class PROCESSENTRY32W(ctypes.Structure):
+            _fields_ = [("dwSize", wintypes.DWORD), ("cntUsage", wintypes.DWORD), ("th32ProcessID", wintypes.DWORD),
+                        ("th32DefaultHeapID", ctypes.c_size_t), ("th32ModuleID", wintypes.DWORD),
+                        ("cntThreads", wintypes.DWORD), ("th32ParentProcessID", wintypes.DWORD),
+                        ("pcPriClassBase", ctypes.c_long), ("dwFlags", wintypes.DWORD),
+                        ("szExeFile", wintypes.WCHAR * 260)]
+
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+        snap = k32.CreateToolhelp32Snapshot(0x2, 0)  # TH32CS_SNAPPROCESS
+        if snap in (None, wintypes.HANDLE(-1).value):
+            return out
+        try:
+            e = PROCESSENTRY32W()
+            e.dwSize = ctypes.sizeof(e)
+            ok = k32.Process32FirstW(snap, ctypes.byref(e))
+            while ok:
+                out[e.th32ProcessID] = (e.th32ParentProcessID, e.szExeFile)
+                ok = k32.Process32NextW(snap, ctypes.byref(e))
+        finally:
+            k32.CloseHandle(snap)
+        return out
+    for d in Path("/proc").glob("[0-9]*"):
+        try:
+            stat = (d / "stat").read_text()
+            name = stat[stat.index("(") + 1 : stat.rindex(")")]
+            out[int(d.name)] = (int(stat[stat.rindex(")") + 2 :].split()[1]), name)
+        except (OSError, ValueError, IndexError):
+            continue
+    return out
+
+
+def claude_session() -> tuple[str | None, int]:
+    """(session key, pid of the Claude Code process) of the session running this process, so a
+    reservation survives a restart of its MCP server (/mcp reconnect). (None, 0) outside Claude Code."""
+    pid, procs = os.getppid(), None
+    try:
+        procs = _parent_map()
+    except Exception:
+        procs = {}
+    seen = set()
+    while pid and pid not in seen and pid in procs:
+        seen.add(pid)
+        ppid, name = procs[pid]
+        if name.lower().startswith("claude"):
+            break
+        pid = ppid
+    else:
+        pid = 0
+    sid = os.environ.get("CLAUDE_CODE_SESSION_ID")
+    if sid:
+        return f"id:{sid}", pid
+    return (f"pid:{socket.gethostname()}:{pid}", pid) if pid else (None, 0)
+
+
 @contextlib.contextmanager
 def _os_lock(path: Path, timeout: float = 10.0):
     """Exclusive OS-level lock on `path` (short critical sections only)."""
@@ -136,6 +198,8 @@ class ConsoleLock:
         self.token = uuid.uuid4().hex
         self.pid = os.getpid()
         self.machine = socket.gethostname()
+        self.session, self.session_pid = claude_session()
+        self.last_lease_left: float | None = None
 
     # -- file plumbing -------------------------------------------------------
     @property
@@ -161,7 +225,12 @@ class ConsoleLock:
         if not info or info.get("expires_at", 0) <= time.time():
             return None
         if info.get("machine") == socket.gethostname() and not pid_alive(int(info.get("pid", 0))):
-            return None
+            # Its MCP server died. If that Claude Code session still runs, the server is being
+            # restarted (/mcp reconnect): keep the reservation for the rest of the lease, its
+            # new server takes it back (adopt). Otherwise it is free.
+            spid = int(info.get("session_pid", 0))
+            if not (spid and pid_alive(spid)):
+                return None
         return info
 
     def _public(self, info: dict) -> dict:
@@ -203,6 +272,8 @@ class ConsoleLock:
                         "reason": cur.get("reason", "") if mine and (keep_reason or not reason) else reason,
                         "pid": self.pid,
                         "machine": self.machine,
+                        "session": self.session,
+                        "session_pid": self.session_pid,
                         "acquired_at": cur["acquired_at"] if mine else now,
                         "expires_at": now + self.lease_seconds,
                     }
@@ -213,17 +284,43 @@ class ConsoleLock:
                 raise ConsoleBusy(self._public(cur))
             time.sleep(min(poll, remaining))
 
+    def adopt(self) -> str | None:
+        """After a restart of this session's server: take back the reservation the previous server
+        held. Returns a note for the agent (None when there was nothing of ours)."""
+        if not self.session:
+            return None
+        with self._guard():
+            cur = self._read()
+            if not cur or cur.get("session") != self.session or cur.get("token") == self.token:
+                return None
+            if cur.get("machine") == self.machine and pid_alive(int(cur.get("pid", 0))):
+                return None  # another live server of the same session (e.g. two configs): leave it
+            if cur.get("expires_at", 0) <= time.time():
+                with contextlib.suppress(OSError):
+                    self.path.unlink()
+                return ("This session held the console before its MCP server restarted, but the lease expired "
+                        "meanwhile: it is no longer reserved. Call xbox_lock again before continuing.")
+            cur.update(token=self.token, pid=self.pid, session_pid=self.session_pid,
+                       expires_at=time.time() + self.lease_seconds)
+            self._write(cur)
+        return ("This session's reservation survived the restart of its MCP server and was taken back "
+                f"(reason: {cur.get('reason')!r}). Out-of-band runs can continue.")
+
     def claim(self, reason: str) -> dict:
         """Reserve the console if it is free (keeping our reason if we already hold it); never waits."""
         return self.acquire(reason, keep_reason=True)
 
     def renew(self) -> bool:
-        """Extend our lease. False if we don't hold the console."""
+        """Extend our lease. False if we don't hold the console. `last_lease_left` keeps how many
+        seconds were left just before (to warn a holder whose out-of-band work nearly lost it)."""
         with self._guard():
             cur = self._read()
             if not cur or cur.get("token") != self.token:
+                self.last_lease_left = None
                 return False
-            cur["expires_at"] = time.time() + self.lease_seconds
+            now = time.time()
+            self.last_lease_left = cur.get("expires_at", now) - now
+            cur["expires_at"] = now + self.lease_seconds
             self._write(cur)
             return True
 

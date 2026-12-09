@@ -1,3 +1,4 @@
+import os
 import io
 import time
 
@@ -740,3 +741,83 @@ def test_falls_back_to_the_card_when_the_stream_cant_start(shared):
         assert card.broker_error and "status" not in card.broker_error
     finally:
         squatter.close()
+
+
+def test_read_text_file_honours_max_bytes(server):
+    """The console's xbdm ignores getfile offset/size and sends the whole file (AnyController,
+    2026-12-09): max_bytes / tail must still cut it."""
+    full = server.xbox.download("Hdd:/log.txt")
+    head = server.xbox_read_text_file("Hdd:/log.txt", max_bytes=5)
+    assert head.endswith("\n" + full[:5].decode()) and f"[{len(full)} bytes, read the first 5]" in head
+    tail = server.xbox_read_text_file("Hdd:/log.txt", max_bytes=5, tail=True)
+    assert tail.endswith(full[-5:].decode()) and "read the last 5" in tail
+
+
+# ---------------------------------------------------------------------------
+# Sessions' feedback (2026-12-09)
+# ---------------------------------------------------------------------------
+def _dead_pid() -> int:
+    import subprocess
+    import sys
+
+    p = subprocess.Popen([sys.executable, "-c", "pass"])
+    p.wait()
+    return p.pid
+
+
+def test_lock_survives_a_restart_of_the_sessions_server(tmp_path, monkeypatch):
+    """CubeX: a /mcp reconnect left the console free for a minute in the middle of a batch."""
+    monkeypatch.setenv("XBOX360_CACHE_DIR", str(tmp_path / "cache"))
+    old = ConsoleLock("10.0.0.1", owner="cubex")
+    old.session, old.session_pid = "id:S1", os.getpid()  # this test process stands for claude.exe
+    old.acquire("batch k9")
+    info = old._read()
+    info["pid"] = _dead_pid()  # its MCP server died (restart)
+    old._write(info)
+    other = ConsoleLock("10.0.0.1", owner="someone else")
+    other.session, other.session_pid = "id:S2", os.getpid()
+    with pytest.raises(ConsoleBusy, match="cubex"):
+        other.acquire("x")  # still reserved while the session lives
+    new = ConsoleLock("10.0.0.1", owner="cubex")
+    new.session, new.session_pid = "id:S1", os.getpid()
+    assert "taken back" in new.adopt() and new._read()["reason"] == "batch k9"
+    assert new.held_by_me() and new._read()["acquired_at"] == info["acquired_at"]
+    assert new.adopt() is None  # nothing left to adopt
+
+    # Lease ran out during the restart: say it is lost.
+    info = new._read()
+    info.update(pid=_dead_pid(), expires_at=time.time() - 1)
+    new._write(info)
+    again = ConsoleLock("10.0.0.1", owner="cubex")
+    again.session, again.session_pid = "id:S1", os.getpid()
+    assert "no longer reserved" in again.adopt() and other.status() is None
+
+    # The whole session is gone (session pid dead): free at once, as before.
+    other.acquire("x")
+    info = other._read()
+    info.update(pid=_dead_pid(), session_pid=_dead_pid())
+    other._write(info)
+    assert ConsoleLock("10.0.0.1").status() is None
+
+
+def test_lock_status_warns_when_the_lease_nearly_ran_out(server, monkeypatch):
+    server.console_lock.acquire("long batch")
+    info = server.console_lock._read()
+    info["expires_at"] = time.time() + 30
+    server.console_lock._write(info)
+    st = server.xbox_lock_status()
+    assert "only 30 s left" in st["warning"] or "only 29 s left" in st["warning"]
+    assert "warning" not in server.xbox_lock_status()  # renewed by the previous call
+    server.console_lock.release()
+
+
+def test_lock_says_when_the_console_is_unreachable(server, monkeypatch):
+    """AnyController: held_by_me true with only a timeout buried in "debugger"."""
+    monkeypatch.setattr(server, "xbox", XboxConsole("127.0.0.1", 1, timeout=0.5))
+    monkeypatch.setattr(server, "_ensure_notifier", lambda: None)
+    info = server.xbox_lock("test")
+    assert info["held_by_me"] and info["console_reachable"] is False and "unreachable" in info["warning"]
+    assert "debugger" not in info
+    info = server.xbox_lock("again")  # already ours: checked another way
+    assert info["console_reachable"] is False
+    server.console_lock.release()
