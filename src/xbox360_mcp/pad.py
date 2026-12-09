@@ -179,7 +179,7 @@ def parse_state(payload: str) -> dict:
     return {
         "console": raw.get("console"),                 # off | on | suspended (= console in standby)
         "authenticated": raw.get("auth") == "yes",     # the console accepted the pad (inputs count)
-        "player": int(raw.get("player", 0)) or None,   # 1-4 from the LED ring, may change while running
+        "player": int(raw.get("player", 0)) or None,   # 1-4 from the last LED pattern; a plugin may reassign the slot without it
         "buttons": decode_buttons(mask),
         "left_stick": [round(lx / 32767, 3), round(ly / 32767, 3)],
         "right_stick": [round(rx / 32767, 3), round(ry / 32767, 3)],

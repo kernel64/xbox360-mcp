@@ -65,7 +65,7 @@ which player, what is pressed, current vibration), `xbox_pad` (press / hold / re
 sticks and triggers, exact multi-step sequences timed by the pad itself), `xbox_pad_rumble` (the
 vibration the game sends: did the hit make the pad shake?) and `xbox_power` (on = wake from
 standby, off = Guide hold menu). The player number can change while running (a console plugin may
-reorder pads): never assume player 1. Pad inputs change the console: they reserve it like deploy.
+reorder pads, and then the LED-based number in xbox_pad_state can be stale): never assume player 1. Pad inputs change the console: they reserve it like deploy.
 Check the result on screen with xbox_capture_photo.
 """
 
@@ -1017,7 +1017,8 @@ def _rumble_view(r: dict, limit: int = RUMBLE_SHOWN) -> dict:
 def xbox_pad_state() -> dict:
     """State of the xbox360-pad controller plugged into the console: console (on | suspended =
     standby | off = not enumerated), authenticated (the console accepted the pad: only then do its
-    inputs count), player (1-4 from the LED ring, may change while running), buttons held, sticks
+    inputs count), player (1-4 from the LED pattern the console last sent; a console plugin such as
+    AnyController can reassign the slot without updating the LED: confirm on screen), buttons held, sticks
     (-1..1, y up positive), triggers (0..1), rumble (0-255 per motor, left = large) and
     rumble_last_id (pass it as since_id to xbox_pad_rumble to see only new vibration)."""
     return pad.state()
