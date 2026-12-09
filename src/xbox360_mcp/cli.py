@@ -15,14 +15,16 @@ import sys
 import time
 from pathlib import Path
 
-from . import analysis, broker, capture, deploy as deploy_mod, jrpc
+from . import analysis, broker, capture, deploy as deploy_mod, jrpc, pad as pad_mod
 from .client import XboxConsole
 from .framebuffer import to_png
 from .lock import ConsoleBusy, ConsoleLock, describe as describe_lock
 from .notify import NotificationListener
 from .protocol import XbdmConnectionError, XbdmError, is_read_only_command, normalize_path
 
-WRITE_COMMANDS = {"put", "rm", "mkdir", "deploy", "run", "reboot", "notify"}
+WRITE_COMMANDS = {"put", "rm", "mkdir", "deploy", "run", "reboot", "notify", "power"}
+# xbox360-pad firmware commands that change what the console receives (they take the console lock).
+PAD_WRITE_COMMANDS = {"wake", "guide", "press", "hold", "release", "stick", "trigger", "neutral", "set", "seq"}
 
 
 def _hex(s: str) -> int:
@@ -104,6 +106,13 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("crash", help="crash report of stopped threads")
     s = sub.add_parser("notify", help="XNotify toast (JRPC2)")
     s.add_argument("message")
+    s = sub.add_parser("pad", help="xbox360-pad controller: any firmware command (state, press a 100, seq ..., rumble)")
+    s.add_argument("command", nargs="+")
+    s.add_argument("--pad-host", default=os.environ.get("XBOX360_PAD_HOST"), help="pad IP (default: discovery)")
+    s = sub.add_parser("power", help="turn the console on (wake) or off (Guide menu) through the xbox360-pad")
+    s.add_argument("action", choices=["on", "off"])
+    s.add_argument("--timeout", type=float, default=60)
+    s.add_argument("--pad-host", default=os.environ.get("XBOX360_PAD_HOST"), help="pad IP (default: discovery)")
     s = sub.add_parser("raw", help="raw XBDM command")
     s.add_argument("command", nargs=argparse.REMAINDER)
 
@@ -182,7 +191,11 @@ def main(argv: list[str] | None = None) -> int:
         print("reservation cleared" if lock.release(force=True) else "nothing to clear")
         return 0
     # commands that change the console reserve it for their duration, like the MCP tools do
-    needs_lock = args.cmd in WRITE_COMMANDS or (args.cmd == "raw" and not is_read_only_command(" ".join(args.command)))
+    needs_lock = (
+        args.cmd in WRITE_COMMANDS
+        or (args.cmd == "raw" and not is_read_only_command(" ".join(args.command)))
+        or (args.cmd == "pad" and args.command[0].lower() in PAD_WRITE_COMMANDS)
+    )
     x = XboxConsole(args.host, args.port)
     try:
         if needs_lock:
@@ -191,7 +204,7 @@ def main(argv: list[str] | None = None) -> int:
     except ConsoleBusy as e:
         print(f"error: {e} Retry later or pass --wait-lock SECONDS.", file=sys.stderr)
         return 4
-    except (XbdmError, XbdmConnectionError, FileNotFoundError, PermissionError, ValueError) as e:
+    except (XbdmError, XbdmConnectionError, pad_mod.PadError, FileNotFoundError, PermissionError, ValueError) as e:
         print(f"error: {e}", file=sys.stderr)
         return 1
     finally:
@@ -294,6 +307,12 @@ def _dispatch(x: XboxConsole, a) -> int:
         print("ok" if jrpc.xnotify(x, a.message) else "JRPC2 not available")
     elif c == "raw":
         _print(x.raw(" ".join(a.command)))
+    elif c == "pad":
+        reply = pad_mod.Pad(a.pad_host).command(" ".join(a.command))
+        print(reply.replace("|", "\n") if a.command[0].lower() == "log" else reply)
+    elif c == "power":
+        p = pad_mod.Pad(a.pad_host)
+        _print(p.power_on(a.timeout) if a.action == "on" else p.power_off(a.timeout))
     return 0
 
 

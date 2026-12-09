@@ -20,7 +20,7 @@ from mcp.server.mcpserver import Image, MCPServer as _Server
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import ToolAnnotations
 
-from . import analysis, capture as capture_mod, deploy as deploy_mod, jrpc, ppc
+from . import analysis, capture as capture_mod, deploy as deploy_mod, jrpc, pad as pad_mod, ppc
 from .client import XboxConsole
 from .config import Config
 from .framebuffer import to_png
@@ -58,6 +58,15 @@ multi-step test, call `xbox_lock(reason=...)` so nobody launches something else 
 call `xbox_unlock` when you are done. If another session holds it you get a "Console reserved by"
 error: either wait with `xbox_lock(wait_seconds=...)` or do other work and retry later.
 Never work around a reservation (e.g. with xbox_raw_command).
+
+If an xbox360-pad (Pico W seen by the console as a wired Xbox 360 controller) is plugged into the
+console, you can play like a person: `xbox_pad_state` (is the console on, did it accept the pad,
+which player, what is pressed, current vibration), `xbox_pad` (press / hold / release buttons, move
+sticks and triggers, exact multi-step sequences timed by the pad itself), `xbox_pad_rumble` (the
+vibration the game sends: did the hit make the pad shake?) and `xbox_power` (on = wake from
+standby, off = Guide hold menu). The player number can change while running (a console plugin may
+reorder pads): never assume player 1. Pad inputs change the console: they reserve it like deploy.
+Check the result on screen with xbox_capture_photo.
 """
 
 cfg = Config.from_env()
@@ -66,6 +75,7 @@ notifier = NotificationListener(cfg.host, cfg.port, attach_debugger=cfg.attach_d
 console_lock = ConsoleLock(cfg.host, lease_seconds=cfg.lock_lease)
 atexit.register(lambda: console_lock.release())
 card = capture_mod.CaptureCard.from_env()
+pad = pad_mod.Pad()  # host from XBOX360_PAD_HOST, else LAN discovery on first use
 
 
 def _stop_recording_at_exit() -> None:
@@ -151,7 +161,7 @@ def _error_text(e: Exception) -> str:
             f"Console unreachable: {e}\nCheck: console powered on, same LAN, IP {cfg.host} correct, "
             "xbdm.xex loaded by DashLaunch. If it froze, the user may have to power-cycle it."
         )
-    if isinstance(e, (ConsoleBusy, XbdmError, capture_mod.CaptureError)):
+    if isinstance(e, (ConsoleBusy, XbdmError, capture_mod.CaptureError, pad_mod.PadError)):
         return str(e)
     if isinstance(e, PermissionError):
         return f"Refused: {e}"
@@ -910,6 +920,144 @@ def xbox_lock_status() -> dict | str:
     """Who has the console reserved (owner, reason, for how long, lease left), or "free".
     If you hold it, this call renews your lease (like every xbox_* call)."""
     return _lock_info()
+
+
+# ---------------------------------------------------------------------------
+# xbox360-pad: a real wired controller driven over Wi-Fi
+# ---------------------------------------------------------------------------
+MAX_WAIT = 100.0  # stay under Claude Code's ~120 s before a call goes to the background
+
+
+def _rumble_view(r: dict) -> dict:
+    now = r["now_ms"]
+    return {
+        "current": r["current"],
+        "events": [e.to_dict(now) for e in r["events"]],
+        "next_since_id": r["last_id"],
+        **({"lost": "older events were overwritten (64 kept): poll more often"} if r["lost"] else {}),
+    }
+
+
+@tool(RO)
+def xbox_pad_state() -> dict:
+    """State of the xbox360-pad controller plugged into the console: console (on | suspended =
+    standby | off = not enumerated), authenticated (the console accepted the pad: only then do its
+    inputs count), player (1-4 from the LED ring, may change while running), buttons held, sticks
+    (-1..1, y up positive), triggers (0..1), rumble (0-255 per motor, left = large) and
+    rumble_last_id (pass it as since_id to xbox_pad_rumble to see only new vibration)."""
+    return pad.state()
+
+
+@tool(WRITE)
+def xbox_pad(
+    action: Literal["press", "hold", "release", "move", "set", "sequence", "stop", "neutral"],
+    buttons: str | list[str] | None = None,
+    ms: int = 100,
+    left_stick: list[float] | None = None,
+    right_stick: list[float] | None = None,
+    lt: float | None = None,
+    rt: float | None = None,
+    steps: list[dict] | None = None,
+    wait: bool = True,
+) -> dict:
+    """Use the controller like a player. Buttons: a b x y lb rb ls rs start back guide up down left
+    right (D-pad), combined as "a+b" or a list. Sticks are [x, y] in -1.0..1.0 (y up = positive),
+    triggers 0.0..1.0.
+
+    - press: press `buttons` for `ms` (default 100, max 30000) then release.
+    - hold / release: hold `buttons` until released (release without buttons = all). Held inputs are
+      released if this server disconnects.
+    - move: change only the given sticks / triggers (left_stick, right_stick, lt, rt); the rest stays.
+    - set: the whole pad at once in one USB report (buttons + sticks + triggers; the rest released).
+    - sequence: `steps` = [{"buttons": "a", "ms": 100}, {"ms": 50}, {"buttons": "a+b",
+      "left_stick": [1, 0], "lt": 1, "ms": 300}, ...]: each step is the whole pad state for `ms`,
+      timed by the pad itself (millisecond accurate, no network jitter), then neutral. 64 steps,
+      600 s max. Use it for combos, quick-time events, precise movement.
+    - stop: stop a running sequence (neutral). neutral: release everything, centre sticks.
+
+    wait=True (press, sequence) returns when the inputs are done (up to 100 s), with the vibration
+    the game sent meanwhile. The console must be on (xbox_power on)."""
+    _guard_write()
+    before = pad.state()
+    rid = before["rumble_last_id"]
+    if action == "press":
+        if not buttons:
+            raise ValueError("press needs buttons")
+        pad.press(buttons, ms)
+        duration = ms / 1000
+    elif action == "hold":
+        if not buttons:
+            raise ValueError("hold needs buttons")
+        pad.hold(buttons)
+        duration = 0
+    elif action == "release":
+        pad.release(buttons)
+        duration = 0
+    elif action == "move":
+        if left_stick is None and right_stick is None and lt is None and rt is None:
+            raise ValueError("move needs left_stick, right_stick, lt or rt")
+        for which, stick in (("l", left_stick), ("r", right_stick)):
+            if stick is not None:
+                pad.stick(which, *stick)
+        for which, value in (("l", lt), ("r", rt)):
+            if value is not None:
+                pad.trigger(which, value)
+        duration = 0
+    elif action == "set":
+        pad.set(buttons, left_stick, right_stick, lt, rt)
+        duration = 0
+    elif action == "sequence":
+        duration = pad.sequence(steps or []) / 1000
+    elif action == "stop":
+        pad.stop()
+        duration = 0
+    else:
+        pad.neutral()
+        duration = 0
+    out: dict = {"done": action}
+    if wait and duration:
+        if duration > MAX_WAIT:
+            out["note"] = f"still running ({duration:g} s): check xbox_pad_state(sequence) and xbox_pad_rumble later"
+        else:
+            time.sleep(duration)
+            if action == "sequence":
+                pad.wait_idle(5)
+    out["state"] = pad.state()
+    r = pad.rumble(rid)
+    if r["events"]:
+        out["rumble"] = _rumble_view(r)
+    return out
+
+
+@tool(RO)
+def xbox_pad_rumble(since_id: int | None = None, wait_seconds: float = 0) -> dict:
+    """Vibration the console sent to the controller: one event per change of the motor levels
+    (left = large / low-frequency motor, right = small one, 0-255; 0,0 = stopped), with how long
+    ago it happened. since_id=None returns the recent history (64 kept); pass next_since_id from
+    the previous call to get only new events. wait_seconds > 0 blocks until a new event arrives
+    (max 100 s): start it, then act, e.g. "did taking damage make the pad shake?"."""
+    st = pad.state() if since_id is None and wait_seconds else None
+    since = since_id if since_id is not None else (st["rumble_last_id"] if st else 0)
+    wait = min(max(wait_seconds, 0), MAX_WAIT)
+    r = pad.wait_rumble(since, wait) if wait else pad.rumble(since)
+    out = _rumble_view(r)
+    if wait and not r["events"]:
+        out["timed_out"] = True
+    return out
+
+
+@tool(DESTRUCTIVE)
+def xbox_power(action: Literal["on", "off"], timeout_seconds: float = 60) -> dict:
+    """Turn the console on or off through the xbox360-pad controller, like a player.
+    on: wake signal from standby, then waits until the console has booted far enough to enumerate
+    and accept the pad (~5 s; then xbdm needs a few more seconds). Not possible after a mains power
+    loss until the console has been turned on once with the pad plugged in.
+    off: holds Guide, chooses "Turn off console" and waits for standby. Ends the running title."""
+    _guard_write()
+    timeout = min(max(timeout_seconds, 5), MAX_WAIT)
+    if action == "on":
+        return pad.power_on(timeout)
+    return pad.power_off(timeout)
 
 
 def main() -> None:

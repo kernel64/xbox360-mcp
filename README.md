@@ -95,6 +95,7 @@ Everything goes through environment variables:
 | `XBOX360_ATTACH_DEBUGGER` | `0` | see below |
 | `XBOX360_LOCK_LEASE` | `600` | how long a reservation lasts without activity, in seconds (see below) |
 | `XBOX360_OWNER` | project folder | name other sessions see when you hold the console |
+| `XBOX360_PAD_HOST` | discovery | IP of the xbox360-pad controller (see below); found on the LAN by UDP broadcast otherwise |
 
 **Read-only mode.** With `XBOX360_READ_ONLY=1`, nothing can be written, deleted, launched or
 rebooted, and the raw command only accepts known read commands. I'd start like that to try it out.
@@ -209,6 +210,35 @@ directly as before.
 
 `xbox360 capture devices` shows what was found and whether the stream runs. It's Windows only for now
 (DirectShow).
+
+## Controller (xbox360-pad)
+
+xbox360-pad is a Raspberry Pi Pico W plugged into a USB port of the console. The
+console sees a genuine wired Xbox 360 controller (it passes the XSM3 authentication), and the Pico
+takes its orders over Wi-Fi. With it, an agent can play like a person and notice when the game makes
+the pad vibrate:
+
+| Tool | |
+|---|---|
+| `xbox_pad_state` | console on / standby, pad accepted, player number, what is pressed, current vibration |
+| `xbox_pad` | `press`, `hold`, `release`, `move` (sticks, triggers), `set` (the whole pad in one report), `sequence` (up to 64 steps timed by the Pico to the millisecond), `stop`, `neutral` |
+| `xbox_pad_rumble` | every vibration change the game sent (both motors, 0-255), `since_id`, and a wait for the next one |
+| `xbox_power` | `on`: wakes the console from standby; `off`: Guide hold, "Turn off console" |
+
+`xbox_pad` reports the vibration that happened while it was pressing, so "hit the enemy, did the pad
+shake?" is one call. Inputs change the console, so they reserve it like a deploy does; reading the
+state or the vibration never does. The player number comes from the LED ring and can change while
+running (a console plugin may reorder the pads). Waking only works if the console was turned on once
+with the pad plugged in since it was last unplugged from the mains.
+
+```powershell
+uv run xbox360 pad state
+uv run xbox360 pad press a 100
+uv run xbox360 pad "seq a 100; none 50; a+b lt=255 ls=0,32767 300"
+uv run xbox360 pad rumble
+uv run xbox360 power off
+uv run xbox360 power on
+```
 
 ## Command line
 
