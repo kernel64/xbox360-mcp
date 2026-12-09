@@ -131,7 +131,7 @@ def test_server_pad_tools(server, fake):
     server.xbox_pad("move", left_stick=[0, 1], rt=0.5)
     assert "stick l 0 32767" in fp.history and "trigger r 128" in fp.history
     r = server.xbox_pad("sequence", steps=[{"buttons": "b", "ms": 50}, {"ms": 50}])
-    assert r["state"]["sequence"] == "idle"
+    assert "sequence" not in r["state"] and r["state"]["console"] == "on"
     with pytest.raises(ToolError, match="press needs buttons"):
         server.xbox_pad("press")
 

@@ -931,6 +931,19 @@ MAX_WAIT = 100.0  # stay under Claude Code's ~120 s before a call goes to the ba
 RUMBLE_SHOWN = 30
 
 
+def _brief(st: dict) -> dict:
+    """What an agent needs after an action; xbox_pad_state has everything."""
+    out = {k: st[k] for k in ("console", "authenticated", "player")}
+    held = {k: st[k] for k in ("buttons", "left_stick", "right_stick", "lt", "rt") if st[k] not in ([], [0.0, 0.0], 0.0)}
+    if held:
+        out["held"] = held
+    if st["sequence"] != "idle":
+        out["sequence"] = st["sequence"]
+    if st["rumble"] != {"left": 0, "right": 0}:
+        out["rumble_now"] = st["rumble"]
+    return out
+
+
 def _rumble_view(r: dict, limit: int = RUMBLE_SHOWN) -> dict:
     """Compact: one "#id -ago_s left,right" string per event (Claude re-reads every result)."""
     now, events = r["now_ms"], r["events"]
@@ -1028,7 +1041,7 @@ def xbox_pad(
             time.sleep(duration)
             if action == "sequence":
                 pad.wait_idle(5)
-    out["state"] = pad.state()
+    out["state"] = _brief(pad.state())
     r = pad.rumble(rid)
     if r["events"]:
         out["rumble"] = _rumble_view(r)
@@ -1061,9 +1074,9 @@ def xbox_power(action: Literal["on", "off"], timeout_seconds: float = 60) -> dic
     off: holds Guide, chooses "Turn off console" and waits for standby. Ends the running title."""
     _guard_write()
     timeout = min(max(timeout_seconds, 5), MAX_WAIT)
-    if action == "on":
-        return pad.power_on(timeout)
-    return pad.power_off(timeout)
+    r = pad.power_on(timeout) if action == "on" else pad.power_off(timeout)
+    r["state"] = _brief(r["state"])
+    return r
 
 
 def main() -> None:
