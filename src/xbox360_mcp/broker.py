@@ -298,7 +298,10 @@ class Broker:
         skip = int(self.spec.get("warmup", 10))  # first frames after opening the card are corrupt
         with conn:
             while True:
-                data = conn.recv(1 << 20)
+                try:
+                    data = conn.recv(1 << 20)
+                except OSError:  # ffmpeg killed (broker stopping, card unplugged): same as the end of stream
+                    return
                 if not data:
                     return
                 buf += data
